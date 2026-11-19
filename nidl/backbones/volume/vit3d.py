@@ -452,6 +452,25 @@ class VisionTransformer3D(nn.Module):
 
         return self.pos_drop(x)
 
+    def _patch_grid(self, x: Tensor) -> list[int]:
+        """Patch grid ``[H', W', D']`` of an input ``(B, C, H, W, D)``."""
+        patch_size = self.patch_embed.patch_size
+        return [s // p for s, p in zip(x.shape[-3:], patch_size, strict=False)]
+
+    def _resize_pos_embed(self, grid: Sequence[int]) -> Optional[Tensor]:
+        """Trilinear resize of the patch position embeddings to ``grid``
+        (prefix rows unchanged)."""
+        grid = tuple(grid)
+        if self.pos_embed is None or grid == tuple(self.grid_size):
+            return self.pos_embed
+        n = 0 if self.no_embed_class else self.num_prefix_tokens
+        prefix, pos = self.pos_embed[:, :n], self.pos_embed[:, n:]
+        pos = pos.reshape(1, *self.grid_size, -1).permute(0, 4, 1, 2, 3)
+        pos = nn.functional.interpolate(
+            pos, size=grid, mode="trilinear", align_corners=False
+        )
+        return torch.cat([prefix, pos.flatten(2).transpose(1, 2)], dim=1)
+
     def _patch_tokens(self, x: Tensor) -> Tensor:
         """
         Slice patch tokens from a token sequence.
