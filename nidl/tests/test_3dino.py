@@ -272,6 +272,13 @@ class Test3DINO(unittest.TestCase):
                 }
             },
         )
+        fresh = dino3d.instantiate(cfg.model["3dino"], random_state=0)
+        dino3d._match_official_init(fresh)
+        # DINOv2 init: cls_token N(0, 1e-6), the same in the teacher
+        self.assertLess(float(fresh.student.cls_token.abs().max()), 1e-4)
+        self.assertTrue(
+            torch.equal(fresh.teacher.cls_token, fresh.student.cls_token)
+        )
         augmentations = {
             "n_local_crops": 2,
             "global_crop_size": 32,
@@ -291,7 +298,7 @@ class Test3DINO(unittest.TestCase):
                 value = trainer.callback_metrics[f"{name}/train"]
                 self.assertTrue(torch.isfinite(value), name)
 
-            # DINOv2 init: no stochastic depth in the teacher, tiny cls_token
+            # DINOv2 init: no stochastic depth in the teacher
             def drop(vit):
                 return {
                     m.drop_prob
@@ -301,8 +308,6 @@ class Test3DINO(unittest.TestCase):
 
             self.assertEqual(drop(model.teacher), {0.0})
             self.assertEqual(drop(model.student), {0.3})
-            self.assertLess(float(model.teacher.cls_token.abs().max()), 1e-4)
-            self.assertTrue(torch.equal(model.teacher.cls_token, model.student.cls_token))
             ckpt = next(Path(root).rglob("last.ckpt"))
 
             # high-res adaptation: teacher weights, position embeddings 2^3 -> 3^3
