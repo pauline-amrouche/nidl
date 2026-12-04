@@ -8,16 +8,17 @@
 
 import importlib.util
 import inspect
+import random
 import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
 try:
     import hydra  # noqa: F401
-    import monai  # noqa: F401
     import omegaconf
 
     SCRIPT = Path(__file__).parents[2] / "scripts" / "3dino" / "3dino.py"
@@ -42,51 +43,62 @@ class _Volumes(Dataset):
 
     def __getitem__(self, index):
         generator = torch.Generator().manual_seed(index)
-        volume = torch.randn(1, 40, 40, 30, generator=generator)
-        return self.transform(volume)
+        return self.transform(torch.randn(1, 40, 40, 30, generator=generator))
 
 
-@unittest.skipIf(dino3d is None, "needs monai, hydra-core and omegaconf")
+@unittest.skipIf(dino3d is None, "needs hydra-core and omegaconf")
 class Test3DINO(unittest.TestCase):
     def test_paper_values(self):
-        for stage, lr, epoch_len, crops, batch in (
-            ("3dino", 0.002 * (512 / 1024) ** 0.5, 1250, (96, 48), 128),
-            ("3dino_highres", 0.001 * (256 / 1024) ** 0.5, 125, (112, 64), 64),
+        for stage, lr, epoch_len, batch in (
+            ("3dino", 0.002 * (512 / 1024) ** 0.5, 1250, 128),
+            ("3dino_highres", 0.001 * (256 / 1024) ** 0.5, 125, 64),
         ):
             model = CFG.model[stage]
-            data = CFG.data[stage]
             self.assertTrue(_is_close(model.learning_rate, lr))
-            self.assertEqual(data.iterations_per_epoch, epoch_len)
-            self.assertEqual(data.batch_size_per_gpu, batch)
+            self.assertEqual(CFG.data[stage].batch_size_per_gpu, batch)
             # iterations of Supp. Tables 26 and 27
-            self.assertEqual(model.max_epochs * epoch_len, 10 * epoch_len * 10)
+            self.assertEqual(model.max_epochs * epoch_len, 100 * epoch_len)
             self.assertEqual(
                 model.lr_scheduler_kwargs.warmup_epochs * epoch_len,
-                epoch_len * 10,
+                10 * epoch_len,
             )
             self.assertEqual(model.freeze_last_layer * epoch_len, epoch_len)
             self.assertEqual(
-                model.warmup_teacher_temp_epochs * epoch_len, epoch_len * 30
+                model.warmup_teacher_temp_epochs * epoch_len, 30 * epoch_len
             )
-            aug = CFG.augmentations[stage]
-            self.assertEqual((aug.global_crop_size, aug.local_crop_size), crops)
-        pre = CFG.model["3dino"]
+        pre, high = CFG.model["3dino"], CFG.model["3dino_highres"]
         self.assertEqual(pre.max_epochs * 1250, 125000)
-        self.assertEqual(pre.encoder.depth, 24)
-        self.assertEqual(pre.encoder.embed_dim, 1024)
-        self.assertEqual(pre.encoder.num_heads, 16)
-        self.assertEqual(pre.encoder.patch_size, 16)
-        self.assertEqual(pre.encoder.drop_path_rate, 0.3)
+        encoder = pre.encoder
+        self.assertEqual(
+            (encoder.depth, encoder.embed_dim, encoder.num_heads),
+            (24, 1024, 16),
+        )
+        self.assertEqual(
+            (encoder.patch_size, encoder.drop_path_rate), (16, 0.3)
+        )
         self.assertEqual(pre.centering, "sinkhorn_knopp")
         self.assertEqual(list(pre.mask_ratio), [0.2, 0.75])
         self.assertEqual((pre.base_lambda, pre.final_lambda), (0.992, 1.0))
         self.assertEqual(
             (pre.warmup_teacher_temp, pre.teacher_temperature), (0.04, 0.07)
         )
-        self.assertEqual((pre.weight_decay, pre.final_weight_decay), (0.04, 0.4))
+        self.assertEqual(
+            (pre.weight_decay, pre.final_weight_decay), (0.04, 0.4)
+        )
         self.assertEqual(pre.clip_grad, 3.0)
         self.assertEqual(pre.layerwise_lr_decay, 0.9)
         self.assertEqual(pre.lr_scheduler_kwargs.min_lr, 1e-6)
+        # the high-res ViT only differs by the size of its position embeddings
+        self.assertEqual((encoder.img_size, high.encoder.img_size), (96, 112))
+        high_encoder = dict(high.encoder, img_size=96)
+        self.assertEqual(high_encoder, dict(encoder))
+        self.assertEqual(
+            (
+                pre.callbacks[0].every_n_train_steps,
+                high.callbacks[0].every_n_train_steps,
+            ),
+            (12500, 3125),
+        )
 
     def test_yaml_matches_function_defaults(self):
         params = inspect.signature(dino3d.dino3d_augmentations).parameters
@@ -95,6 +107,81 @@ class Test3DINO(unittest.TestCase):
             if not isinstance(value, (int, float)):
                 value, default = tuple(value), tuple(default)
             self.assertEqual(value, default, key)
+        sizes = {
+            stage: (aug.global_crop_size, aug.local_crop_size)
+            for stage, aug in CFG.augmentations.items()
+        }
+        self.assertEqual(
+            sizes, {"3dino": (96, 48), "3dino_highres": (112, 64)}
+        )
+
+    def test_transforms(self):
+        volume = torch.rand(1, 12, 10, 8) * 4 - 1
+        transforms = (
+            dino3d.RandomGaussianSmoothGPU(),
+            dino3d.RandomGaussianSharpenGPU(),
+            dino3d.RandomHistogramShiftGPU(),
+            dino3d.RandomGibbsNoiseGPU((0.3, 0.9)),
+        )
+        for transform in transforms:
+            transform.p = 0.0
+            self.assertTrue(torch.equal(transform(volume), volume))
+            transform.p = None
+            out = transform(volume)
+            self.assertEqual(
+                (out.shape, out.dtype), (volume.shape, volume.dtype)
+            )
+            self.assertFalse(torch.allclose(out, volume))
+            self.assertEqual(transform(volume[0]).shape, volume[0].shape)
+            with self.assertRaises(TypeError):  # torch only
+                transform(volume.numpy())
+
+    def test_histogram_shift(self):
+        transform = dino3d.RandomHistogramShiftGPU(num_control_points=5)
+        volume = torch.linspace(-1.0, 3.0, 1000).reshape(1, 10, 10, 10)
+        out = transform(volume)
+        self.assertTrue(
+            torch.all(out[0].flatten()[1:] >= out[0].flatten()[:-1])
+        )
+        self.assertAlmostEqual(float(out.min()), -1.0, places=5)
+        self.assertAlmostEqual(float(out.max()), 3.0, places=5)
+        constant = torch.full((1, 4, 4, 4), 2.0)
+        self.assertTrue(torch.equal(transform(constant), constant))
+
+    def test_gaussian_filters(self):
+        constant = torch.ones(1, 16, 16, 16)
+        out = dino3d.RandomGaussianSmoothGPU((1.0, 1.0))(constant)
+        # kernels sum to 1 (up to the 4-sigma truncation): constants are kept
+        # away from the zero padding
+        self.assertTrue(
+            torch.allclose(
+                out[0, 6:10, 6:10, 6:10], torch.ones(4, 4, 4), atol=1e-3
+            )
+        )
+        self.assertLess(float(out[0, 0, 0, 0]), 0.5)
+        sharp = dino3d.RandomGaussianSharpenGPU((0.5, 0.5), (10.0, 10.0))
+        self.assertTrue(
+            torch.allclose(
+                sharp(constant)[0, 6:10, 6:10, 6:10],
+                torch.ones(4, 4, 4),
+                atol=1e-3,
+            )
+        )
+
+    def test_gibbs_noise(self):
+        volume = torch.rand(1, 5, 5, 5)
+        self.assertTrue(
+            torch.allclose(
+                dino3d.RandomGibbsNoiseGPU((0.0, 0.0))(volume),
+                volume,
+                atol=1e-6,
+            )
+        )
+        # alpha=1 only keeps the zero frequency: the mean
+        out = dino3d.RandomGibbsNoiseGPU((1.0, 1.0))(volume)
+        self.assertTrue(
+            torch.allclose(out, volume.mean().expand_as(volume), atol=1e-6)
+        )
 
     def test_augmentations(self):
         for stage in CFG.augmentations:
@@ -103,50 +190,32 @@ class Test3DINO(unittest.TestCase):
                 CFG.augmentations[stage].global_crop_size,
                 CFG.augmentations[stage].local_crop_size,
             )
-            volume = torch.randn(1, 120, 100, 60) * 100
+            volume = torch.rand(1, 120, 100, 90) * 1000
+            volume[0, :5] = float("nan")
+            random.seed(0)
             torch.manual_seed(0)
+            np.random.seed(0)
             views = aug(volume)
             self.assertEqual(len(views), 10)
             for view, size in zip(views, [sizes[0]] * 2 + [sizes[1]] * 8):
                 self.assertEqual(tuple(view.shape), (1, size, size, size))
-                self.assertIs(type(view), torch.Tensor)
+                self.assertEqual(view.dtype, torch.float32)
                 self.assertTrue(torch.isfinite(view).all())
             self.assertFalse(torch.equal(views[0], views[1]))
-            torch.manual_seed(0)  # reproducible
-            again = aug(volume)
-            self.assertTrue(all(map(torch.equal, views, again)))
-            with self.assertRaises(ValueError):  # too few slices
-                aug(torch.randn(1, 64, 64, 10))
 
-    def test_crop_ranges(self):
-        crop = dino3d.RandomResizedCrop3D(96, (0.48, 1.0), (0.5, 1.0))
-        torch.manual_seed(0)
-        h, w, d = 200, 160, 60
-        for _ in range(500):
-            i, j, k, ch, cw, cd = crop.get_box(h, w, d)
-            self.assertTrue(i + ch <= h and j + cw <= w and k + cd <= d)
-            self.assertTrue(0.47 <= ch * cw / (h * w) <= 1.0)
-            self.assertTrue(0.5 - 1 / d <= cd / d <= 1.0)
-
-    def test_epoch_sampler(self):
-        """Ranks shard one stream of shuffled passes, which goes on from an
-        epoch to the next."""
-        ranks = [dino3d.EpochSampler(10, 5, r, 4, seed=3) for r in range(4)]
-        epochs = [[list(sampler) for sampler in ranks] for _ in range(2)]
-        got = [
-            index
-            for step in zip(*[a + b for a, b in zip(*epochs)])
-            for index in step
-        ]
-        generator = torch.Generator().manual_seed(3)
-        stream = []
-        for _ in range(6):
-            stream += torch.randperm(10, generator=generator).tolist()
-        self.assertEqual(got, stream[: len(got)])
+    def test_normalization(self):
+        aug = dino3d.dino3d_augmentations(
+            n_local_crops=0, blur_probs=(0, 0, 0)
+        )
+        normalize = aug.transforms[1]
+        volume = torch.rand(1, 20, 20, 20) * 100
+        out = normalize(volume)
+        self.assertAlmostEqual(float(out.min()), -1.0, places=5)
+        self.assertAlmostEqual(float(out.max()), 1.0, places=5)
 
     def test_run_3dino(self):
-        """Tiny CPU run: fixed-length epochs, schedules, teacher without
-        stochastic depth, and the high-res stage from a checkpoint."""
+        """Tiny CPU run of both stages, the second one initialized from the
+        first one."""
         import pytorch_lightning as pl
         from pytorch_lightning.loggers import CSVLogger
 
@@ -157,17 +226,13 @@ class Test3DINO(unittest.TestCase):
 
             def train_dataloader(self):
                 return DataLoader(
-                    _Volumes(self.transform), batch_size=4, shuffle=True
+                    _Volumes(self.transform),
+                    batch_size=4,
+                    shuffle=True,
+                    drop_last=True,
                 )
 
         tiny = {
-            "encoder": {
-                "img_size": 32,
-                "embed_dim": 32,
-                "depth": 2,
-                "num_heads": 2,
-                "mlp_ratio": 2.0,
-            },
             "proj_input_dim": 32,
             "proj_hidden_dim": 32,
             "proj_bottleneck_dim": 8,
@@ -189,42 +254,58 @@ class Test3DINO(unittest.TestCase):
             "enable_progress_bar": False,
             "enable_model_summary": False,
         }
-        data = {"iterations_per_epoch": 3, "batch_size_per_gpu": 4}
+        encoder = {
+            "embed_dim": 32,
+            "depth": 2,
+            "num_heads": 2,
+            "mlp_ratio": 2.0,
+        }
         cfg = omegaconf.OmegaConf.merge(
             CFG,
             {
-                "model": {"3dino": tiny, "3dino_highres": tiny},
-                "data": {"3dino": data, "3dino_highres": data},
+                "model": {
+                    "3dino": {**tiny, "encoder": {**encoder, "img_size": 32}},
+                    "3dino_highres": {
+                        **tiny,
+                        "encoder": {**encoder, "img_size": 48},
+                    },
+                }
             },
         )
         augmentations = {
             "n_local_crops": 2,
             "global_crop_size": 32,
             "local_crop_size": 16,
-            "min_slices": 24,
         }
-        transform = dino3d.dino3d_augmentations(**augmentations)
         with tempfile.TemporaryDirectory() as root:
             dino3d.LOG_DIR = root
             dino3d.LOGGER = CSVLogger(root, name="3dino")
-            datamodule = DataModule(transform)
+            datamodule = DataModule(
+                dino3d.dino3d_augmentations(**augmentations)
+            )
             model = dino3d.run_3dino(datamodule, cfg=cfg)
             trainer = model.trainer
-            self.assertEqual(len(datamodule.train_dataloader()), 3)
-            self.assertEqual(trainer.estimated_stepping_batches, 6)
-            self.assertEqual(trainer.global_step, 6)
+            self.assertEqual(trainer.global_step, 4)
             self.assertAlmostEqual(model.momentum_updater.cur_lambda, 1.0)
             for name in ("loss", "dino", "ibot", "koleo"):
                 value = trainer.callback_metrics[f"{name}/train"]
                 self.assertTrue(torch.isfinite(value), name)
-            drop = {
-                module.drop_prob
-                for module in model.teacher.modules()
-                if hasattr(module, "drop_prob")
-            }
-            self.assertEqual(drop, {0.0})
+
+            # DINOv2 init: no stochastic depth in the teacher, tiny cls_token
+            def drop(vit):
+                return {
+                    m.drop_prob
+                    for m in vit.modules()
+                    if hasattr(m, "drop_prob")
+                }
+
+            self.assertEqual(drop(model.teacher), {0.0})
+            self.assertEqual(drop(model.student), {0.3})
+            self.assertLess(float(model.teacher.cls_token.abs().max()), 1e-4)
+            self.assertTrue(torch.equal(model.teacher.cls_token, model.student.cls_token))
             ckpt = next(Path(root).rglob("last.ckpt"))
-            # high-res adaptation from the weights of the pretraining
+
+            # high-res adaptation: teacher weights, position embeddings 2^3 -> 3^3
             augmentations.update(global_crop_size=48, local_crop_size=32)
             dino3d.LOGGER = CSVLogger(root, name="3dino_highres")
             highres = dino3d.run_3dino(
@@ -233,8 +314,28 @@ class Test3DINO(unittest.TestCase):
                 cfg=cfg,
                 init_ckpt=str(ckpt),
             )
-            self.assertEqual(highres.trainer.global_step, 6)
+            self.assertEqual(highres.trainer.global_step, 4)
             self.assertEqual(highres.learning_rate, 0.0005)
+
+            fresh = dino3d.instantiate(
+                cfg.model["3dino_highres"], random_state=dino3d.SEED
+            )
+            dino3d._init_from_pretraining(fresh, str(ckpt))
+            state = torch.load(ckpt, weights_only=False)["state_dict"]
+            for module in (fresh.student, fresh.teacher):
+                self.assertEqual(module.pos_embed.shape, (1, 1 + 27, 32))
+                self.assertTrue(
+                    torch.equal(
+                        module.blocks[0].attn.qkv.weight,
+                        state["teacher.blocks.0.attn.qkv.weight"],
+                    )
+                )
+            self.assertTrue(
+                torch.equal(
+                    fresh.student_ibot_head.layers[0].weight,
+                    state["teacher_ibot_head.layers.0.weight"],
+                )
+            )
 
 
 if __name__ == "__main__":

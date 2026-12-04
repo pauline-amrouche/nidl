@@ -7,98 +7,30 @@
 ##########################################################################
 """3DINO pretraining [1]_ with nidl.
 
-Contents
---------
-- :func:`dino3d_augmentations`: the 3DINO multi-crop augmentation pipeline
-  (2 global + 8 local crops of a volume). The name asked for is
-  ``3dino_augmentations``, which is not a valid Python identifier.
+- :func:`dino3d_augmentations`: 2 global + 8 local crops of a volume
+  (``3dino_augmentations`` is not a valid Python identifier).
 - :func:`run_3dino`: trains :class:`nidl.estimators.ssl.DINOv2` with the
   hyper-parameters of ``3dino.yaml`` on a ``LightningDataModule``.
 
 Usage::
 
-    from omegaconf import OmegaConf
-
-    cfg = OmegaConf.load("3dino.yaml")
     transform = dino3d_augmentations(**cfg.augmentations["3dino"])
-    # `dataset[i]` must return `transform(volume)`: a list of 10 tensors,
-    # 2 global (1, 96, 96, 96) then 8 local (1, 48, 48, 48) crops.
-    # Your DataModule must use the batch size per GPU of `cfg.data["3dino"]`
-    # and a map-style dataset.
-    run_3dino(my_datamodule)                    # pretraining
-    run_3dino(my_datamodule, stage="3dino_highres",  # high-res adaptation
-              init_ckpt="logs/3dino/.../epoch090-step112500.ckpt")
+    # dataset[i] returns transform(volume), a (1, H, W, D) float tensor
+    run_3dino(datamodule)  # pretraining
+    run_3dino(datamodule, "3dino_highres", init_ckpt=".../step112500.ckpt")
 
-Volumes are ``(C, H, W, D)`` (or ``(H, W, D)``): ``H, W`` are the in-slice
-dimensions and ``D`` the cross-slice one (DICOM slices).
+Differences with the paper / official code (AICONSlab/3DINO):
 
-Reproducibility notes
----------------------
-Everything in Table "Additional 3DINO-ViT pretraining parameters" (Supp.
-Table 26), in Supp. Table 27 and in the Methods is set in ``3dino.yaml``.
-What is NOT exactly the paper is listed here; ``3dino.yaml`` marks each value
-as [paper], [DINOv2] (assumed), [derived] or [engineering].
-
-A. Not given in the paper: DINOv2 defaults are assumed (3DINO is built on
-   DINOv2).
-   - 8 local crops; 65536 prototypes; head hidden/bottleneck dims
-     2048/256; student temperature 0.1; iBOT and KoLeo weights 1.0 and 0.1;
-     fraction of masked global crops 0.5; LayerScale 1e-5; LayerNorm eps
-     1e-6; uniform stochastic depth; layer-wise lr decay on the patch
-     embedding x0.2; AdamW lr warmup starting at 0; weight-norm gain of the
-     last head layer trainable.
-   - The KoLeo term is absent from the pseudo-code of Supp. Fig. 14, which
-     is also simplified (it pairs each teacher view with the same student
-     view). We keep the DINOv2 loss: teacher global crop vs. all *other*
-     student crops, plus KoLeo.
-   - ``base learning rate`` is taken as the DINOv2 ``base_lr``, scaled by
-     ``sqrt(global_batch / 1024)``: 0.0014142 (pretraining), 0.0005
-     (high-res). If the paper means the final lr, set 0.002 / 0.001.
-   - Intensity augmentations: the paper lists contrast adjustment, additive
-     noise, Gibbs noise and histogram shift, but neither their probabilities
-     nor magnitudes (not in the text this file was written from).
-     We use MONAI default magnitudes and DINOv2-like probabilities
-     (contrast 0.8 as the colour jitter; 0.2 for the others; blur 1.0 / 0.1 /
-     0.5 for global crop 1 / global crop 2 / local crops). Blur is kept
-     since it is not colour related (an assumption), solarization and
-     grayscale are dropped (the paper says colour augmentations cannot be
-     used). Flip probability 0.5 on each of the 3 axes (assumption).
-   - Crop interpolation (trilinear, no anti-aliasing), the aspect-ratio range
-     of the in-slice crop (3/4, 4/3, torchvision default), the percentile
-     normalization without clipping and the use of the whole volume (not a
-     brain/body mask) are not specified.
-   - Precision (bf16 mixed here, DINOv2 uses fp16 with FSDP) and the
-     checkpointing frequency are not specified.
-
-B. nidl differs from DINOv2 / 3DINO; not changeable from this script,
-   except what is patched in :func:`run_3dino`.
-   - nidl schedules in epochs, the paper in iterations. A DINOv2 epoch is
-     1250 iterations (125 for the high-res stage), so all values of the
-     paper are exact multiples (``3dino.yaml``) and :func:`run_3dino` makes
-     the training loader yield that many batches per epoch (an infinite
-     shuffled stream, as the DINOv2 ``InfiniteSampler``). But the teacher
-     temperature warmup is a per-epoch staircase in nidl (30 steps from 0.04
-     to 0.07) and a per-iteration ramp in DINOv2, and the minimum lr is
-     1e-6 for every layer-wise lr group (DINOv2: 1e-6 x the group multiplier).
-   - nidl freezes the last layer by dropping its gradient during the first
-     epoch (as DINO); DINOv2 sets its lr to 0 (AdamW moments differ slightly).
-   - PATCHED: nidl builds the teacher as a copy of the student, so the
-     teacher would use stochastic depth (0.3); DINOv2 / 3DINO teacher has none.
-     :func:`run_3dino` sets the teacher drop-path rates to 0.
-   - ``cls_token`` is initialized with trunc-normal(0.02) (DINOv2: 1e-6);
-     position embeddings are interpolated trilinearly
-     (``align_corners=False``).
-   - DDP instead of FSDP; a restart from a checkpoint restarts the sample
-     stream from its beginning.
-
-C. Out of reach of this file.
-   - The 98,815 volumes (and the 53,758 for the high-res stage) include a
-     private dataset (Sunnybrook acute stroke) and random subsets
-     (FastMRI knee, RSNA-ICH, NLST, 4D-Lung) whose seeds are not given.
-     Build your own ``LightningDataModule`` with >24 (>48 for high-res)
-     slices per volume.
-   - Runs are not bit-wise reproducible (multi-GPU, bf16, MONAI/worker
-     randomness).
+- Volumes are assumed isotropic and quasi-raw brain MRI: the official
+  dataset-side steps for anisotropic data (slice-axis swap, time-point
+  selection, minimum number of slices, caching) are dropped, and the crop is
+  isotropic (see :func:`dino3d_augmentations`).
+- DDP + bf16 instead of FSDP + fp16; nidl warms the teacher temperature up
+  per epoch (official: per iteration) and freezes the last layer by dropping
+  its gradient (official: lr 0).
+- Position embeddings are resized to the exact grid (official: scale factor
+  with a +0.1 offset); MONAI parameters are those of its defaults.
+- Epochs: see ``3dino.yaml``. Runs are not bit-wise reproducible.
 
 References
 ----------
@@ -109,24 +41,28 @@ References
 
 from __future__ import annotations
 
-import itertools
 import math
-import warnings
-from collections.abc import Iterator, Sequence
+import random
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
-import monai.transforms as mt
 import pytorch_lightning as pl
 import torch
-import torch.distributed as dist
 import torch.nn.functional as func
 from hydra.utils import instantiate
-from monai.data import MetaTensor
 from omegaconf import DictConfig, OmegaConf
 from pytorch_lightning import LightningDataModule
 from pytorch_lightning.loggers import CSVLogger
-from torch.utils.data import DataLoader, Sampler
+from torchvision.transforms import Compose, Lambda, RandomChoice
+
+from nidl.transforms import MultiViewsTransform, VolumeTransform
+from nidl.transforms.volume.augmentation import (
+    RandomFlip,
+    RandomGaussianNoise,
+    RandomResizedCrop,
+    RandomRotation,
+)
 
 # Constants defined by the user -------------------------------------------
 SEED = 42
@@ -135,387 +71,475 @@ LOGGER = CSVLogger(save_dir=LOG_DIR, name="3dino")
 CONFIG = Path(__file__).with_name("3dino.yaml")
 
 
-# Augmentations -------------------------------------------------------------
-class RandomResizedCrop3D:
-    """3DINO ``RandomResizedCrop`` for volumes.
+# Torch transforms -------------------------------------------------------
+# Not in nidl: all of them run in torch, on the device of their input.
 
-    The two in-slice dimensions are cropped as in the standard 2D
-    ``RandomResizedCrop`` (random area fraction and aspect ratio); the
-    cross-slice crop size is sampled independently, so the crop can be
-    stretched or squashed along the slices. The crop is then resized to
-    ``(size, size, size)`` (trilinear).
+
+class TorchVolumeTransform(VolumeTransform):
+    """Volume transform computed with torch, on the device of its input.
+
+    Input and output are torch tensors of shape (C, H, W, D) or (H, W, D).
+    Numpy arrays are rejected, so that nothing silently runs on the CPU.
+    """
+
+    def parse_data(self, data):
+        data = super().parse_data(data)
+        if not isinstance(data, torch.Tensor):
+            raise TypeError(
+                f"{self.name} needs a torch.Tensor, got {type(data)}"
+            )
+        return data
+
+
+def zero_nans(data: torch.Tensor) -> torch.Tensor:
+    """Replace the NaN voxels by 0."""
+    return data.masked_fill(torch.isnan(data), 0.0)
+
+
+class RobustRescalingGPU(TorchVolumeTransform):
+    """Clip a volume to two percentiles and rescale it to a target range.
+
+    Same idea as :class:`nidl.transforms.volume.preprocessing.RobustRescaling`
+    (percentiles computed on the whole volume), computed with torch instead of
+    numpy on the CPU. Equivalent to MONAI's ScaleIntensityRangePercentiles.
+
+    TODO: Change back to nidl's RobustRescaling when a GPU version is added.
 
     Parameters
     ----------
-    size: int
-        Output size (isotropic).
-    scale_inplane: tuple of float
-        Range of the fraction of the in-slice area (H x W) of the crop.
-    scale_crossslice: tuple of float
-        Range of the fraction of the number of slices (D) of the crop.
-    ratio_inplane: tuple of float, default=(3/4, 4/3)
-        Range of the in-slice aspect ratio (W / H) of the crop.
+    percentiles : (float, float), default=(0.5, 99.5)
+        Lower and upper percentiles (in [0, 100]) used as clipping bounds.
+
+    out_min_max : (float, float), default=(0, 1)
+        Range of the output.
     """
 
     def __init__(
-        self,
-        size: int,
-        scale_inplane: Sequence[float],
-        scale_crossslice: Sequence[float],
-        ratio_inplane: Sequence[float] = (3 / 4, 4 / 3),
+        self, percentiles=(0.5, 99.5), out_min_max=(0.0, 1.0), **kwargs
     ):
-        self.size = int(size)
-        self.scale_inplane = tuple(scale_inplane)
-        self.scale_crossslice = tuple(scale_crossslice)
-        self.ratio_inplane = tuple(ratio_inplane)
-
-    @staticmethod
-    def _uniform(low: float, high: float) -> float:
-        return low + (high - low) * torch.rand(()).item()
-
-    @staticmethod
-    def _randint(low: int, high: int) -> int:
-        """Uniform integer in [low, high)."""
-        return int(torch.randint(low, high, ()).item())
-
-    def get_box(
-        self, h: int, w: int, d: int
-    ) -> tuple[int, int, int, int, int, int]:
-        """Sample the crop ``(i, j, k, crop_h, crop_w, crop_d)``."""
-        # In-slice: torchvision RandomResizedCrop.get_params
-        log_ratio = tuple(math.log(r) for r in self.ratio_inplane)
-        for _ in range(10):
-            area = h * w * self._uniform(*self.scale_inplane)
-            ratio = math.exp(self._uniform(*log_ratio))
-            crop_w = round(math.sqrt(area * ratio))
-            crop_h = round(math.sqrt(area / ratio))
-            if 0 < crop_h <= h and 0 < crop_w <= w:
-                i = self._randint(0, h - crop_h + 1)
-                j = self._randint(0, w - crop_w + 1)
-                break
-        else:  # fallback: central crop, ratio within the range
-            in_ratio = w / h
-            if in_ratio < min(self.ratio_inplane):
-                crop_w = w
-                crop_h = round(crop_w / min(self.ratio_inplane))
-            elif in_ratio > max(self.ratio_inplane):
-                crop_h = h
-                crop_w = round(crop_h * max(self.ratio_inplane))
-            else:
-                crop_h, crop_w = h, w
-            i, j = (h - crop_h) // 2, (w - crop_w) // 2
-        # Cross-slice: independent fraction of the slices
-        crop_d = min(
-            d, max(1, round(d * self._uniform(*self.scale_crossslice)))
+        super().__init__(**kwargs)
+        self.percentiles = self._parse_range(
+            percentiles, check_min=0, check_max=100
         )
-        k = self._randint(0, d - crop_d + 1)
-        return i, j, k, crop_h, crop_w, crop_d
+        self.out_min_max = self._parse_range(out_min_max)
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        """Crop and resize a ``(C, H, W, D)`` volume."""
-        i, j, k, h, w, d = self.get_box(*x.shape[1:])
-        crop = x[:, i : i + h, j : j + w, k : k + d]
-        return func.interpolate(
-            crop[None],
-            size=(self.size,) * 3,
-            mode="trilinear",
-            align_corners=False,
-        )[0]
-
-
-class Dino3DView:
-    """One 3DINO view of a (normalized) volume: crop, flips, intensity
-    augmentations, blur. See :func:`dino3d_augmentations`."""
-
-    def __init__(
-        self,
-        crop: RandomResizedCrop3D,
-        flip_prob: float,
-        contrast_prob: float,
-        contrast_gamma: Sequence[float],
-        histogram_shift_prob: float,
-        histogram_shift_control_points: int,
-        gibbs_prob: float,
-        gibbs_alpha: Sequence[float],
-        noise_prob: float,
-        noise_std: float,
-        blur_prob: float,
-        blur_sigma: Sequence[float],
-    ):
-        self.crop = crop
-        sigma = tuple(blur_sigma)
-        self.augment = mt.Compose(
-            [
-                *[
-                    mt.RandFlip(prob=flip_prob, spatial_axis=axis)
-                    for axis in range(3)
-                ],
-                # intensity: the counterpart of DINOv2 colour jitter
-                mt.RandAdjustContrast(
-                    prob=contrast_prob, gamma=tuple(contrast_gamma)
-                ),
-                mt.RandHistogramShift(
-                    num_control_points=histogram_shift_control_points,
-                    prob=histogram_shift_prob,
-                ),
-                mt.RandGibbsNoise(prob=gibbs_prob, alpha=tuple(gibbs_alpha)),
-                mt.RandGaussianNoise(prob=noise_prob, std=noise_std),
-                mt.RandGaussianSmooth(
-                    sigma_x=sigma, sigma_y=sigma, sigma_z=sigma, prob=blur_prob
-                ),
-            ]
+    def apply_transform(self, data: torch.Tensor) -> torch.Tensor:
+        quantiles = torch.tensor(
+            [p / 100 for p in self.percentiles],
+            dtype=torch.float32,
+            device=data.device,
         )
-
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        view = self.crop(x)
-        # MONAI transforms own their RNG: reseed from the (per worker, per
-        # epoch) torch RNG, else all workers would draw the same augmentations
-        self.augment.set_random_state(int(torch.randint(2**31 - 1, ())))
-        view = self.augment(view)
-        if isinstance(view, MetaTensor):
-            view = view.as_tensor()
-        return view
+        low, high = torch.quantile(data.flatten().float(), quantiles)
+        out_min, out_max = self.out_min_max
+        if high == low:  # constant volume: nothing to rescale
+            return data - low + out_min
+        data = (data.clamp(low, high) - low) / (high - low)
+        return data * (out_max - out_min) + out_min
 
 
-class Dino3DAugmentation:
-    """Normalization + the global and local views of a volume.
+class CropForegroundGPU(TorchVolumeTransform):
+    """Crop a volume to the bounding box of its foreground, plus a margin.
 
-    Returns the list ``[global_1, global_2, local_1, ..., local_n]``, the
-    input format of :class:`nidl.estimators.ssl.DINOv2`.
+    The foreground is the set of voxels greater than `threshold` in any
+    channel. The box is clipped to the volume. Equivalent to MONAI's
+    CropForeground(select_fn=lambda x: x > threshold, margin=margin,
+    allow_smaller=True), computed with torch. A volume without any
+    foreground is returned unchanged.
+
+    TODO: Move to nidl.
+
+    Parameters
+    ----------
+    margin : int, default=4
+        Margin (in voxels) added on each side of the bounding box.
+
+    threshold : float, default=0.0
+        Voxels strictly above this value are foreground.
+    """
+
+    def __init__(self, margin: int = 4, threshold: float = 0.0, **kwargs):
+        super().__init__(**kwargs)
+        self.margin = margin
+        self.threshold = threshold
+
+    def apply_transform(self, data: torch.Tensor) -> torch.Tensor:
+        foreground = data > self.threshold
+        if foreground.ndim == 4:  # any channel
+            foreground = foreground.any(dim=0)
+        if not foreground.any():
+            return data
+
+        crop = [slice(None)] * (data.ndim - 3)
+        for axis, size in enumerate(foreground.shape):
+            other_axes = tuple(a for a in range(3) if a != axis)
+            positions = foreground.any(dim=other_axes).nonzero().flatten()
+            start = max(int(positions[0]) - self.margin, 0)
+            stop = min(int(positions[-1]) + 1 + self.margin, size)
+            crop.append(slice(start, stop))
+        return data[tuple(crop)]
+
+
+class RandomGammaContrastGPU(TorchVolumeTransform):
+    """Random gamma correction of the contrast: x -> x ** gamma.
+
+    The volume is first normalized to [0, 1] using its own min and max, and
+    scaled back afterwards, as in MONAI's RandAdjustContrast. nidl's
+    RandomContrastAdjust is a linear gain and bias, not a gamma correction.
+
+    TODO: Move to nidl.
+
+    Parameters
+    ----------
+    gamma : (float, float), default=(0.6, 1.5)
+        Range of the exponent, sampled uniformly. gamma < 1 brightens the dark
+        voxels, gamma > 1 darkens them.
+
+    kwargs: dict
+        Keyword arguments given to Transform (e.g. `p`, the probability of
+        applying the transform).
+    """
+
+    def __init__(self, gamma=(0.6, 1.5), **kwargs):
+        super().__init__(**kwargs)
+        self.gamma = self._parse_range(gamma, check_min=0)
+
+    def apply_transform(self, data: torch.Tensor) -> torch.Tensor:
+        gamma = random.uniform(*self.gamma)
+        low = data.min()
+        value_range = data.max() - low
+        return (
+            (data - low) / (value_range + 1e-7)
+        ) ** gamma * value_range + low
+
+
+def _gaussian_filter(
+    data: torch.Tensor, sigma: Sequence[float]
+) -> torch.Tensor:
+    """Separable Gaussian filter of the 3 last dimensions, with zero padding.
+
+    The kernel integrates the Gaussian over each voxel (erf) and is truncated
+    at 4 sigma, as the official 3DINO (MONAI) smoothing.
+    """
+    channels = data.numel() // math.prod(data.shape[-3:])
+    out = data.reshape(1, channels, *data.shape[-3:]).float()
+    for axis, std in enumerate(sigma):
+        tail = int(max(std * 4.0, 0.5) + 0.5)
+        x = torch.arange(-tail, tail + 1, device=out.device, dtype=out.dtype)
+        t = math.sqrt(0.5) / std
+        kernel = 0.5 * ((t * (x + 0.5)).erf() - (t * (x - 0.5)).erf())
+        shape, padding = [1, 1, 1, 1, 1], [0, 0, 0]
+        shape[axis + 2], padding[axis] = -1, tail
+        out = func.conv3d(
+            out,
+            kernel.clamp(min=0).reshape(shape).repeat(channels, 1, 1, 1, 1),
+            padding=padding,
+            groups=channels,
+        )
+    return out.reshape(data.shape)
+
+
+class RandomGaussianSmoothGPU(TorchVolumeTransform):
+    """Random Gaussian smoothing, one standard deviation per axis.
+
+    Same as nidl's RandomGaussianBlur with ``sigma=(a, b) * 3``, but computed
+    with torch (no scipy round trip through the CPU) and with the kernel and
+    zero padding of the official 3DINO smoothing.
+
+    Parameters
+    ----------
+    sigma : (float, float), default=(0.25, 1.5)
+        Range of the standard deviation (in voxels) of each axis, sampled
+        uniformly.
+
+    kwargs: dict
+        Keyword arguments given to Transform (e.g. `p`).
+    """
+
+    def __init__(self, sigma=(0.25, 1.5), **kwargs):
+        super().__init__(**kwargs)
+        self.sigma = self._parse_range(sigma, check_min=0)
+
+    def apply_transform(self, data: torch.Tensor) -> torch.Tensor:
+        sigma = [random.uniform(*self.sigma) for _ in range(3)]
+        return _gaussian_filter(data, sigma)
+
+
+class RandomGaussianSharpenGPU(TorchVolumeTransform):
+    """Random unsharp masking: ``b + alpha * (b - blur(b))``, ``b`` being the
+    blurred volume.
+
+    Not in nidl. As in the official 3DINO sharpening, the first standard
+    deviation is sampled in `sigma` and the second in
+    ``(sigma2_min, first)``, per axis.
+
+    Parameters
+    ----------
+    sigma : (float, float), default=(0.5, 1.0)
+        Range of the first standard deviation of each axis.
+
+    alpha : (float, float), default=(10.0, 30.0)
+        Range of the sharpening strength.
+
+    sigma2_min : float, default=0.5
+        Lower bound of the second standard deviation of each axis.
+
+    kwargs: dict
+        Keyword arguments given to Transform (e.g. `p`).
     """
 
     def __init__(
-        self,
-        views: Sequence[Dino3DView],
-        percentiles: Sequence[float],
-        min_slices: Optional[int],
+        self, sigma=(0.5, 1.0), alpha=(10.0, 30.0), sigma2_min=0.5, **kwargs
     ):
-        self.views = list(views)
-        self.min_slices = min_slices
-        self.normalize = mt.ScaleIntensityRangePercentiles(
-            lower=percentiles[0],
-            upper=percentiles[1],
-            b_min=-1.0,
-            b_max=1.0,
-            clip=False,
-        )
+        super().__init__(**kwargs)
+        self.sigma = self._parse_range(sigma, check_min=0)
+        self.alpha = self._parse_range(alpha, check_min=0)
+        self.sigma2_min = sigma2_min
 
-    def __call__(self, volume: Any) -> list[torch.Tensor]:
-        x = torch.as_tensor(volume, dtype=torch.float32)
-        if x.ndim == 3:
-            x = x[None]
-        if x.ndim != 4:
-            raise ValueError(f"Expected a (C, H, W, D) volume, got {x.shape}.")
-        if self.min_slices and x.shape[-1] < self.min_slices:
+    def apply_transform(self, data: torch.Tensor) -> torch.Tensor:
+        sigma1 = [random.uniform(*self.sigma) for _ in range(3)]
+        sigma2 = [random.uniform(self.sigma2_min, s) for s in sigma1]
+        alpha = random.uniform(*self.alpha)
+        blurred = _gaussian_filter(data, sigma1)
+        return blurred + alpha * (blurred - _gaussian_filter(blurred, sigma2))
+
+
+class RandomHistogramShiftGPU(TorchVolumeTransform):
+    """Random monotone remapping of the intensities (histogram shift).
+
+    Not in nidl. The intensity range of the volume is mapped by a piecewise
+    linear function through `num_control_points` equally spaced points, each
+    one moved randomly between its two neighbours.
+
+    Parameters
+    ----------
+    num_control_points : int, default=10
+        Number of control points (at least 3).
+
+    kwargs: dict
+        Keyword arguments given to Transform (e.g. `p`).
+    """
+
+    def __init__(self, num_control_points: int = 10, **kwargs):
+        super().__init__(**kwargs)
+        if num_control_points < 3:
             raise ValueError(
-                f"Volume with {x.shape[-1]} slices (< {self.min_slices}): "
-                "filter the dataset, 3DINO needs at least that many."
+                f"`num_control_points` must be >= 3, got {num_control_points}"
             )
-        x = self.normalize(x)  # once per volume, before the 10 crops
-        if isinstance(x, MetaTensor):
-            x = x.as_tensor()
-        return [view(x) for view in self.views]
+        self.num_control_points = num_control_points
+
+    def apply_transform(self, data: torch.Tensor) -> torch.Tensor:
+        low, high = data.min(), data.max()
+        if low == high:
+            return data
+        n = self.num_control_points
+        points = [i / (n - 1) for i in range(n)]
+        shifted = list(points)
+        for i in range(1, n - 1):
+            shifted[i] = random.uniform(shifted[i - 1], shifted[i + 1])
+        xp, fp = (
+            torch.tensor(p, dtype=data.dtype, device=data.device)
+            * (high - low)
+            + low
+            for p in (points, shifted)
+        )
+        slope = (fp[1:] - fp[:-1]) / (xp[1:] - xp[:-1])
+        x = data.reshape(-1)
+        index = (torch.searchsorted(xp, x) - 1).clamp(0, n - 2)
+        out = fp[index] + slope[index] * (x - xp[index])
+        return out.reshape(data.shape)
 
 
+class RandomGibbsNoiseGPU(TorchVolumeTransform):
+    """Random Gibbs ringing: low-pass filter of the k-space.
+
+    Not in nidl. Frequencies farther than ``(1 - alpha) * max(shape) *
+    sqrt(2) / 2`` voxels from the center of the k-space are removed;
+    ``alpha=0`` keeps everything.
+
+    Parameters
+    ----------
+    alpha : (float, float), default=(0.0, 1.0)
+        Range of the strength of the low-pass filter, sampled uniformly.
+
+    kwargs: dict
+        Keyword arguments given to Transform (e.g. `p`).
+    """
+
+    def __init__(self, alpha=(0.0, 1.0), **kwargs):
+        super().__init__(**kwargs)
+        self.alpha = self._parse_range(alpha, check_min=0, check_max=1)
+
+    def apply_transform(self, data: torch.Tensor) -> torch.Tensor:
+        alpha = random.uniform(*self.alpha)
+        shape = data.shape[-3:]
+        radius = (1 - alpha) * max(shape) * math.sqrt(2) / 2
+        offsets = [
+            torch.arange(s, device=data.device, dtype=torch.float64)
+            - (s - 1) / 2
+            for s in shape
+        ]
+        grid = torch.meshgrid(*offsets, indexing="ij")
+        keep = sum(g**2 for g in grid).sqrt() <= radius
+        dims = (-3, -2, -1)
+        kspace = torch.fft.fftshift(
+            torch.fft.fftn(data.float(), dim=dims), dim=dims
+        )
+        kspace = torch.fft.ifftshift(kspace * keep, dim=dims)
+        return torch.fft.ifftn(kspace, dim=dims).real
+
+
+# Augmentations ----------------------------------------------------------
 def dino3d_augmentations(
     n_local_crops: int = 8,
     global_crop_size: int = 96,
     local_crop_size: int = 48,
-    global_scale_inplane: Sequence[float] = (0.48, 1.0),
-    global_scale_crossslice: Sequence[float] = (0.5, 1.0),
-    local_scale_inplane: Sequence[float] = (0.16, 0.48),
-    local_scale_crossslice: Sequence[float] = (0.2, 0.5),
-    ratio_inplane: Sequence[float] = (3 / 4, 4 / 3),
-    min_slices: Optional[int] = 24,
-    percentiles: Sequence[float] = (0.05, 99.95),
-    flip_prob: float = 0.5,
-    contrast_prob: float = 0.8,
-    contrast_gamma: Sequence[float] = (0.5, 4.5),
-    histogram_shift_prob: float = 0.2,
-    histogram_shift_control_points: int = 10,
+    global_scale: tuple[float, float] = (0.24, 1.0),
+    local_scale: tuple[float, float] = (0.032, 0.24),
+    ratio: tuple[float, float] = (0.9, 1 / 0.9),
+    percentiles: tuple[float, float] = (0.05, 99.95),
+    flip_prob: float = 0.3,
+    rotate_prob: float = 0.3,
+    intensity_prob: float = 0.8,
+    gamma: tuple[float, float] = (0.5, 2.0),
+    noise_std: float = 0.002,
+    num_control_points: int = 10,
+    blur_probs: tuple[float, float, float] = (1.0, 0.1, 0.5),
+    smooth_sigma: tuple[float, float] = (0.25, 1.5),
+    sharpen_sigma: tuple[float, float] = (0.5, 1.0),
+    sharpen_alpha: tuple[float, float] = (10.0, 30.0),
     gibbs_prob: float = 0.2,
-    gibbs_alpha: Sequence[float] = (0.0, 1.0),
-    noise_prob: float = 0.2,
-    noise_std: float = 0.1,
-    blur_probs: Sequence[float] = (1.0, 0.1, 0.5),
-    blur_sigma: Sequence[float] = (0.25, 1.5),
-) -> Dino3DAugmentation:
-    """3DINO augmentations: 2 global and ``n_local_crops`` local crops.
+    gibbs_alpha: tuple[float, float] = (0.0, 1.0),
+) -> Compose:
+    """3DINO augmentations: 2 global and `n_local_crops` local crops.
 
-    Pipeline, per volume: (1) linear mapping of the 0.05th / 99.95th
-    percentiles of the intensities to -1 / 1; (2) per crop, anisotropic
-    random resized crop (:class:`RandomResizedCrop3D`), random flips, random
-    contrast adjustment, histogram shift, Gibbs noise, additive Gaussian noise
-    and Gaussian blur (MONAI). As in DINOv2, the blur probability differs
-    between global crop 1, global crop 2 and the local crops.
-
-    The defaults are the values of ``3dino.yaml`` (pretraining stage). The
-    types of intensity augmentations are those of the paper but not their
-    probabilities / magnitudes (see the notes at the top of this file).
+    The volume is normalized (NaN set to 0, percentiles mapped to -1 and 1
+    with clipping, foreground cropped), then each view is: random resized
+    crop, flips, 90-degree rotations, one of {gamma, noise, histogram shift},
+    one of {smooth, sharpen} (local crops: smooth only) and, for global crop
+    2, Gibbs noise. Defaults are the values of ``3dino.yaml``.
 
     Parameters
     ----------
-    min_slices: int or None
-        Volumes with less slices (last dimension) raise a ValueError.
-    blur_probs: tuple of 3 floats
-        Blur probability of global crop 1, global crop 2 and local crops.
+    global_scale, local_scale : (float, float)
+        Range of the volume fraction of the crops. The official crop is
+        anisotropic (in-plane area and cross-slice length sampled separately,
+        for anisotropic data); our quasi-raw data are isotropic, so we use
+        nidl's isotropic RandomResizedCrop with the product of both scales.
+
+    blur_probs : (float, float, float)
+        Probability of the smoothing / sharpening of global crop 1, global
+        crop 2 and local crops.
 
     Returns
     -------
-    transform: callable
-        ``(C, H, W, D)`` or ``(H, W, D)`` volume -> list of
-        ``2 + n_local_crops`` tensors ``(C, S, S, S)``.
+    transform: Compose
+        ``(1, H, W, D)`` float tensor -> list of ``2 + n_local_crops`` views.
     """
-    intensity = {
-        "flip_prob": flip_prob,
-        "contrast_prob": contrast_prob,
-        "contrast_gamma": contrast_gamma,
-        "histogram_shift_prob": histogram_shift_prob,
-        "histogram_shift_control_points": histogram_shift_control_points,
-        "gibbs_prob": gibbs_prob,
-        "gibbs_alpha": gibbs_alpha,
-        "noise_prob": noise_prob,
-        "noise_std": noise_std,
-        "blur_sigma": blur_sigma,
-    }
-    global_crop = RandomResizedCrop3D(
-        global_crop_size,
-        global_scale_inplane,
-        global_scale_crossslice,
-        ratio_inplane,
-    )
-    local_crop = RandomResizedCrop3D(
-        local_crop_size,
-        local_scale_inplane,
-        local_scale_crossslice,
-        ratio_inplane,
-    )
+
+    def view(size, scale, blur_prob, gibbs=False, sharpen=True):
+        blur = [RandomGaussianSmoothGPU(smooth_sigma, p=blur_prob)]
+        if sharpen:
+            blur.append(
+                RandomGaussianSharpenGPU(
+                    sharpen_sigma, sharpen_alpha, p=blur_prob
+                )
+            )
+        steps = [
+            RandomResizedCrop(size, tuple(scale), tuple(ratio)),
+            RandomFlip((0, 1, 2), flip_probability=flip_prob),
+            RandomRotation(
+                ((0, 1), (1, 2), (0, 2)), rotation_probability=rotate_prob
+            ),
+            RandomChoice(
+                [
+                    RandomGammaContrastGPU(tuple(gamma), p=intensity_prob),
+                    RandomGaussianNoise(
+                        std=(0.0, noise_std), p=intensity_prob
+                    ),
+                    RandomHistogramShiftGPU(
+                        num_control_points, p=intensity_prob
+                    ),
+                ]
+            ),
+            RandomChoice(blur),
+        ]
+        if gibbs:
+            steps.append(RandomGibbsNoiseGPU(gibbs_alpha, p=gibbs_prob))
+        return Compose(steps)
+
     views = [
-        Dino3DView(global_crop, blur_prob=blur_probs[0], **intensity),
-        Dino3DView(global_crop, blur_prob=blur_probs[1], **intensity),
+        view(global_crop_size, global_scale, blur_probs[0]),
+        view(global_crop_size, global_scale, blur_probs[1], gibbs=True),
         *[
-            Dino3DView(local_crop, blur_prob=blur_probs[2], **intensity)
+            view(local_crop_size, local_scale, blur_probs[2], sharpen=False)
             for _ in range(n_local_crops)
         ],
     ]
-    return Dino3DAugmentation(views, percentiles, min_slices)
-
-
-# Epochs of fixed length ----------------------------------------------------
-class EpochSampler(Sampler):
-    """DINOv2 ``InfiniteSampler`` cut into epochs of ``num_samples``.
-
-    A stream of shuffled passes over the dataset, shared by all processes
-    (same seed) and sharded by rank. Each ``iter`` continues the stream.
-    This way an epoch is ``iterations_per_epoch`` iterations whatever the
-    dataset size, as the epochs of the DINOv2 recipe.
-    """
-
-    def __init__(
-        self,
-        dataset_size: int,
-        num_samples: int,
-        rank: int = 0,
-        world_size: int = 1,
-        seed: int = 0,
-    ):
-        super().__init__()
-        self.num_samples = num_samples
-        self._shard = itertools.islice(
-            self._stream(dataset_size, seed), rank, None, world_size
-        )
-
-    @staticmethod
-    def _stream(size: int, seed: int) -> Iterator[int]:
-        generator = torch.Generator()
-        generator.manual_seed(seed)
-        while True:
-            yield from torch.randperm(size, generator=generator).tolist()
-
-    def __iter__(self) -> Iterator[int]:
-        return itertools.islice(self._shard, self.num_samples)
-
-    def __len__(self) -> int:
-        return self.num_samples
-
-
-def fixed_length_epochs(
-    loader: DataLoader,
-    iterations_per_epoch: int,
-    rank: int = 0,
-    world_size: int = 1,
-    seed: int = 0,
-) -> DataLoader:
-    """Same loader (dataset, batch size, workers...) with epochs of
-    ``iterations_per_epoch`` batches from an :class:`EpochSampler`."""
-    if loader.batch_size is None or isinstance(
-        loader.dataset, torch.utils.data.IterableDataset
-    ):
-        raise TypeError(
-            "3DINO needs a map-style dataset with a `batch_size` in the "
-            "train DataLoader."
-        )
-    batch_size = loader.batch_size
-    return DataLoader(
-        loader.dataset,
-        batch_size=batch_size,
-        sampler=EpochSampler(
-            len(loader.dataset),
-            iterations_per_epoch * batch_size,
-            rank,
-            world_size,
-            seed,
-        ),
-        num_workers=loader.num_workers,
-        collate_fn=loader.collate_fn,
-        pin_memory=loader.pin_memory,
-        drop_last=True,
-        timeout=loader.timeout,
-        worker_init_fn=loader.worker_init_fn,
-        multiprocessing_context=loader.multiprocessing_context,
-        generator=loader.generator,
-        prefetch_factor=loader.prefetch_factor,
-        persistent_workers=loader.persistent_workers,
-        pin_memory_device=loader.pin_memory_device,
+    return Compose(
+        [
+            Lambda(zero_nans),
+            RobustRescalingGPU(tuple(percentiles), out_min_max=(-1.0, 1.0)),
+            CropForegroundGPU(margin=0, threshold=-1.0),
+            MultiViewsTransform(views),
+        ]
     )
 
 
-def _use_fixed_length_epochs(
-    datamodule: LightningDataModule, data_cfg: DictConfig, seed: int
-) -> None:
-    """Patch ``datamodule.train_dataloader`` with
-    :func:`fixed_length_epochs`."""
-    train_dataloader = datamodule.train_dataloader
-
-    def patched() -> DataLoader:
-        loader = train_dataloader()
-        if loader.batch_size != data_cfg.batch_size_per_gpu:
-            warnings.warn(
-                f"Batch size per GPU is {loader.batch_size}, 3DINO uses "
-                f"{data_cfg.batch_size_per_gpu}.",
-                stacklevel=2,
-            )
-        distributed = dist.is_available() and dist.is_initialized()
-        return fixed_length_epochs(
-            loader,
-            data_cfg.iterations_per_epoch,
-            rank=dist.get_rank() if distributed else 0,
-            world_size=dist.get_world_size() if distributed else 1,
-            seed=seed,
-        )
-
-    datamodule.train_dataloader = patched
-
-
-def _disable_teacher_stochastic_depth(model: pl.LightningModule) -> None:
-    """DINOv2: only the student uses stochastic depth (nidl's teacher is a
-    copy of the student)."""
+# Training ---------------------------------------------------------------
+def _match_official_init(model: pl.LightningModule) -> None:
+    """Official 3DINO / DINOv2 init, unlike nidl's: the teacher has no
+    stochastic depth and ``cls_token`` is N(0, 1e-6) (nidl: trunc. normal)."""
     for module in model.teacher.modules():
         if hasattr(module, "drop_prob"):  # timm DropPath
             module.drop_prob = 0.0
+    with torch.no_grad():
+        model.student.cls_token.normal_(std=1e-6)
+        model.teacher.cls_token.copy_(model.student.cls_token)
 
 
-# Training ------------------------------------------------------------------
+def _resize_pos_embed(
+    pos_embed: torch.Tensor, num_prefix_tokens: int, grid: Sequence[int]
+) -> torch.Tensor:
+    """Trilinear resize of the patch position embeddings of a cubic grid, as
+    :class:`nidl.backbones.volume.VisionTransformer3D` does at forward."""
+    prefix, pos = (
+        pos_embed[:, :num_prefix_tokens],
+        pos_embed[:, num_prefix_tokens:],
+    )
+    size = round(pos.shape[1] ** (1 / 3))
+    pos = pos.reshape(1, size, size, size, -1).permute(0, 4, 1, 2, 3)
+    pos = func.interpolate(
+        pos, size=tuple(grid), mode="trilinear", align_corners=False
+    )
+    return torch.cat([prefix, pos.flatten(2).transpose(1, 2)], dim=1)
+
+
+def _init_from_pretraining(model: pl.LightningModule, ckpt: str) -> None:
+    """Official high-resolution init: the teacher (backbone and both heads) of
+    a pretraining checkpoint initializes the student and the teacher; the
+    position embeddings are resized to the new crop size. Optimizer and
+    schedules start from scratch."""
+    # Lightning checkpoints pickle the hyper-parameters (logger...):
+    # `weights_only=True` is impossible, load your own checkpoints only.
+    state = torch.load(ckpt, map_location="cpu", weights_only=False)
+    state = state["state_dict"]
+    for source in ("teacher", "teacher_head", "teacher_ibot_head"):
+        weights = {
+            key.removeprefix(f"{source}."): value
+            for key, value in state.items()
+            if key.startswith(f"{source}.")
+        }
+        for name in (source, source.replace("teacher", "student")):
+            module, loaded = getattr(model, name), dict(weights)
+            if "pos_embed" in loaded:
+                loaded["pos_embed"] = _resize_pos_embed(
+                    loaded["pos_embed"],
+                    module.num_prefix_tokens,
+                    module.grid_size,
+                )
+            module.load_state_dict(loaded)
+
+
 def run_3dino(
     datamodule: LightningDataModule,
     stage: str = "3dino",
@@ -523,34 +547,36 @@ def run_3dino(
     init_ckpt: Optional[str] = None,
     ckpt_path: Optional[str] = None,
 ):
-    """Train 3DINO on ``datamodule``.
+    """Train 3DINO on `datamodule`.
 
     Parameters
     ----------
     datamodule: LightningDataModule
-        Its ``train_dataloader`` must return a map-style dataset of 3DINO
-        crops (see :func:`dino3d_augmentations`) batched by
-        ``batch_size_per_gpu``. The loader is replaced by one with epochs
-        of fixed length (``iterations_per_epoch``). There is no validation.
+        Its train dataloader yields the views of
+        :func:`dino3d_augmentations`, with ``data[stage].batch_size_per_gpu``
+        volumes per GPU.
+
     stage: {"3dino", "3dino_highres"}, default="3dino"
         Pretraining (125000 iterations) or high-resolution adaptation (12500
-        iterations; use ``dino3d_augmentations(**cfg.augmentations[stage])``
-        and 64 volumes per GPU).
-    cfg: DictConfig or None
+        iterations).
+
+    cfg: DictConfig or None, default=None
         Content of ``3dino.yaml`` (default: the file next to this script).
-    init_ckpt: str or None
-        Checkpoint whose weights initialize the model: the epoch-90 checkpoint
-        (iteration 112500) of the pretraining for ``"3dino_highres"``.
-    ckpt_path: str or None
+
+    init_ckpt: str or None, default=None
+        Pretraining checkpoint (iteration 112500) initializing the
+        high-resolution stage.
+
+    ckpt_path: str or None, default=None
         Checkpoint to resume the training from.
 
     Returns
     -------
     dino3d: nidl.estimators.ssl.DINOv2
-        The fitted estimator; the 3DINO-ViT is ``dino3d.encoder`` (teacher).
+        The fitted estimator; the 3DINO-ViT is ``dino3d.encoder``.
     """
     cfg = OmegaConf.load(CONFIG) if cfg is None else cfg
-    pl.seed_everything(SEED)  # before the weights initialization
+    pl.seed_everything(SEED)  # nidl seeds in `fit`, after the init
     # 3dino = instantiate(model.3dino, ...), "3dino" being no Python name
     dino3d = instantiate(
         cfg.model[stage],
@@ -558,11 +584,7 @@ def run_3dino(
         logger=LOGGER,
         default_root_dir=LOG_DIR,
     )
+    _match_official_init(dino3d)
     if init_ckpt is not None:
-        # Lightning checkpoints pickle the hyper-parameters (logger...):
-        # `weights_only=True` is impossible, load your own checkpoints only.
-        state = torch.load(init_ckpt, map_location="cpu", weights_only=False)
-        dino3d.load_state_dict(state["state_dict"])
-    _disable_teacher_stochastic_depth(dino3d)
-    _use_fixed_length_epochs(datamodule, cfg.data[stage], SEED)
+        _init_from_pretraining(dino3d, init_ckpt)
     return dino3d.fit(datamodule=datamodule, ckpt_path=ckpt_path)

@@ -1,186 +1,165 @@
-# 3DINO (Xu et al., npj Digital Medicine 2025, doi:10.1038/s41746-025-02035-w)
-#
-# Hyper-parameters of the 3DINO-ViT pretraining and of its high-resolution
-# adaptation, for `nidl.estimators.ssl.DINOv2`.  Usage (see 3dino.py):
+# 3DINO (Xu et al., npj Digit. Med. 2025, doi:10.1038/s41746-025-02035-w)
+# Hyper-parameters for `nidl.estimators.ssl.DINOv2` (see 3dino.py):
 #
 #     cfg = OmegaConf.load("3dino.yaml")
 #     model = instantiate(cfg.model["3dino"], random_state=SEED,
 #                         logger=LOGGER, default_root_dir=LOG_DIR)
 #
-# Legend of the comments:
-#   [paper]    value given in the paper (main text, Supp. Table 26 or 27)
-#   [DINOv2]   not given in the paper: default of the DINOv2 code base on
-#              which 3DINO is built (ssl_default_config.yaml). Assumed kept.
-#   [derived]  deduced from paper values (see "Epochs" and "Learning rate").
-#   [engineering]  runtime choice, no equivalent in the paper.
+# Tags: [paper] Methods / Supp. Tables 26-27, [official] AICONSlab/3DINO code
+# (the paper does not give it), [derived] computed from the above,
+# [engineering] our runtime choice.
 #
-# Epochs.  nidl schedules the teacher temperature warmup, the freezing of the
-# last layer and the lr warmup in *epochs*, whereas the paper gives them in
-# *iterations*. They are the DINOv2 epoch-based recipe, where one "epoch" is
-# a fixed number of iterations (OFFICIAL_EPOCH_LENGTH = 1250):
-#     125000 it = 100 epochs, lr warmup 12500 it = 10 epochs,
-#     teacher temp warmup 37500 it = 30 epochs, freeze last layer 1250 it = 1
-# For the high-resolution adaptation, everything is "compressed" 10x
-# (12500 it, 1250, 3750, 125): same epoch counts, 125 it per epoch.
-# `data.<stage>.iterations_per_epoch` gives this epoch length: run_3dino()
-# makes the training loader yield exactly that many batches per epoch.
-#
-# Learning rate.  DINOv2 scales the base lr with the global batch size:
-#     lr = base_lr * sqrt(global_batch_size / 1024)
-# Pretraining: 0.002 * sqrt(512 / 1024) = 0.0014142135623730951
-# High-res   : 0.001 * sqrt(256 / 1024) = 0.0005
+# Epochs. nidl schedules the warmups in epochs, the paper in iterations. The
+# values below use the official epoch (1250 it, 125 it for high-res), i.e.
+# N = 1250 x 512 = 640k volumes (resp. 125 x 256 = 32k). For N volumes, scale
+# `max_epochs`, `freeze_last_layer`, `warmup_teacher_temp_epochs` and
+# `lr_scheduler_kwargs.warmup_epochs` by 640000 / N (resp. 32000 / N).
+# Learning rate. DINOv2: base_lr * sqrt(global_batch / 1024).
 
 model:
   3dino: &pretraining
     _target_: nidl.estimators.ssl.DINOv2
     _convert_: all
 
-    # ---- Architecture: ViT-L/16 [paper] ---------------------------------
-    encoder:
+    # ---- ViT-L/16 [paper] -----------------------------------------------
+    encoder: &encoder
       _target_: nidl.backbones.volume.VisionTransformer3D
-      img_size: 96              # global crop size [paper]. Position
-                                # embeddings are interpolated for other sizes
-                                # (local crops, high-res crops) [paper]
-      patch_size: 16            # [paper]
-      in_chans: 1               # [paper] single-channel volumes
-      embed_dim: 1024           # [paper]
-      depth: 24                 # layers [paper]
-      num_heads: 16             # [paper]
-      mlp_ratio: 4.0            # MLP size 4096 = 4 x 1024 [paper]
-      # activation: GELU (default of VisionTransformer3D) [paper]
-      norm_layer:               # [DINOv2] LayerNorm(eps=1e-6)
+      img_size: 96              # global crop; local crops use interpolated
+                                # position embeddings
+      patch_size: 16
+      in_chans: 1
+      embed_dim: 1024
+      depth: 24
+      num_heads: 16
+      mlp_ratio: 4.0
+      norm_layer:               # [official] LayerNorm(eps=1e-6)
         _target_: torch.nn.LayerNorm
         _partial_: true
         eps: 1.0e-6
-      qkv_bias: true            # [DINOv2]
-      proj_bias: true           # [DINOv2]
-      init_values: 1.0e-5       # LayerScale [DINOv2]
-      drop_path_rate: 0.3       # stochastic depth rate [paper]
-      drop_path_uniform: true   # same rate in every block [DINOv2]
-      dynamic_img_size: true    # 3D interpolation of pos. embeddings [paper]
-      mask_token: true          # iBOT masking [paper]
+      qkv_bias: true            # [official]
+      proj_bias: true           # [official]
+      init_values: 1.0e-5       # [official] LayerScale
+      drop_path_rate: 0.3       # [paper] student only (see run_3dino)
+      drop_path_uniform: true   # [official]
+      dynamic_img_size: true
+      mask_token: true          # iBOT
 
-    # ---- DINO / iBOT heads ----------------------------------------------
-    # Separate DINO and iBOT heads: "shared iBOT and DINO head = False" [paper]
-    proj_input_dim: 1024        # = embed_dim
-    proj_hidden_dim: 2048       # [DINOv2]
-    proj_bottleneck_dim: 256    # [DINOv2]
-    proj_output_dim: 65536      # number of prototypes [DINOv2]
-    proj_batch_norm: false      # [DINOv2]
-    proj_norm_last_layer: false # DINOv2 keeps the weight-norm gain trainable
+    # ---- Separate DINO / iBOT heads [paper] -----------------------------
+    proj_input_dim: 1024
+    proj_hidden_dim: 2048       # [official]
+    proj_bottleneck_dim: 256    # [official]
+    proj_output_dim: 65536      # [official] prototypes
+    proj_batch_norm: false
+    proj_norm_last_layer: false # [official] weight-norm gain is trained
 
     # ---- Objectives -----------------------------------------------------
-    num_local_crops: 8          # [DINOv2]
+    num_local_crops: 8          # [official]
     centering: sinkhorn_knopp   # [paper]
-    student_temperature: 0.1    # [DINOv2]
-    teacher_temperature: 0.07   # final teacher temperature [paper]
+    student_temperature: 0.1    # [official]
+    teacher_temperature: 0.07   # [paper]
     warmup_teacher_temp: 0.04   # [paper]
-    warmup_teacher_temp_epochs: 30  # 37500 it [paper] = 30 epochs [derived]
-    ibot_weight: 1.0            # [DINOv2]
-    koleo_weight: 0.1           # KoLeo regularizer weight [DINOv2]
-    mask_ratio: [0.2, 0.75]     # (min, max) masking ratio [paper]
-    mask_probability: 0.5       # fraction of masked global crops [DINOv2]
+    warmup_teacher_temp_epochs: 30  # [paper] 37500 it
+    ibot_weight: 1.0            # [official]
+    koleo_weight: 0.1           # [official]
+    mask_ratio: [0.2, 0.75]     # [paper]
+    mask_probability: 0.5       # [official]
 
-    # ---- Teacher EMA ----------------------------------------------------
-    base_lambda: 0.992          # initial teacher momentum [paper]
-    final_lambda: 1.0           # final teacher momentum [paper], cosine
+    # ---- Teacher EMA [paper] --------------------------------------------
+    base_lambda: 0.992
+    final_lambda: 1.0
 
     # ---- Optimization ---------------------------------------------------
-    optimizer: adamW            # [paper]
+    optimizer: adamW
     optimizer_kwargs:
       betas: [0.9, 0.999]       # [paper]
-    learning_rate: 0.0014142135623730951  # [derived] see "Learning rate"
-    weight_decay: 0.04          # initial weight decay [paper]
-    final_weight_decay: 0.4     # final weight decay [paper], cosine
-    exclude_bias_and_norm_wd: true  # [DINOv2]
+    learning_rate: 0.0014142135623730951  # [derived] 0.002 * sqrt(512 / 1024)
+    weight_decay: 0.04          # [paper]
+    final_weight_decay: 0.4     # [paper]
+    exclude_bias_and_norm_wd: true  # [official]
     layerwise_lr_decay: 0.9     # [paper]
-    patch_embed_lr_mult: 0.2    # [DINOv2]
-    lr_scheduler: warmup_cosine  # LinearWarmupCosineAnnealing [paper]
+    patch_embed_lr_mult: 0.2    # [official]
+    lr_scheduler: warmup_cosine
     lr_scheduler_kwargs:
-      warmup_epochs: 10         # 12500 it [paper] = 10 epochs [derived]
-      warmup_start_lr: 0.0      # [DINOv2]
-      min_lr: 1.0e-6            # final learning rate [paper]
+      warmup_epochs: 10         # [paper] 12500 it
+      warmup_start_lr: 0.0
+      min_lr: 1.0e-6            # [paper]
       interval: step
-    clip_grad: 3.0              # gradient clipping norm [paper]
-    clip_grad_heads: true       # each module (backbone, heads) is clipped
-                                # separately [DINOv2]
-    freeze_last_layer: 1        # 1250 it [paper] = 1 epoch [derived]
+    clip_grad: 3.0              # [paper]
+    clip_grad_heads: true       # [official] clipped per module
+    freeze_last_layer: 1        # [paper] 1250 it
 
     # ---- Trainer: 4 x A100 80GB [paper] ---------------------------------
-    max_epochs: 100             # 125000 it [paper] = 100 x 1250 it [derived]
+    max_epochs: 100             # [paper] 125000 it
     accelerator: gpu
     devices: 4
     num_nodes: 1
-    strategy: ddp               # [engineering] DINOv2 uses FSDP
-    precision: bf16-mixed       # [engineering] not given in the paper
-    use_distributed_sampler: false  # sharding done by run_3dino()
+    strategy: ddp               # [engineering] official: FSDP
+    precision: bf16-mixed       # [engineering] official: fp16
     num_sanity_val_steps: 0
     log_every_n_steps: 50
-    callbacks:                  # [engineering]
+    callbacks:                  # [engineering] official: every 12500 it
       - _target_: pytorch_lightning.callbacks.ModelCheckpoint
-        every_n_epochs: 10      # epoch 90 = iteration 112500 = starting
-        save_top_k: -1          # point of the high-resolution adaptation
+        every_n_train_steps: 12500  # step112500 starts the high-res stage
+        save_top_k: -1
         save_last: true
-        filename: "epoch{epoch:03d}-step{step}"
+        filename: "step{step}"
         auto_insert_metric_name: false
       - _target_: pytorch_lightning.callbacks.LearningRateMonitor
         logging_interval: step
 
-  # High-resolution adaptation: same parameter schedules compressed to 12500
-  # iterations. Starts from the weights of the 112500th pretraining iteration
-  # (epoch 90 checkpoint, see run_3dino(init_ckpt=...)).
-  # Only the learning rate differs in the model (Supp. Table 27); the rest
-  # (crop size 112/64, batch 64 per GPU, 125 it per epoch) is in the
-  # `data` and `augmentations` sections.
+  # High-res adaptation [paper]: same schedules over 12500 it. Starts from the
+  # teacher of the pretraining (see run_3dino(init_ckpt=...)).
   3dino_highres:
     <<: *pretraining
-    learning_rate: 0.0005       # [derived] 0.001 * sqrt(256/1024)
+    encoder:
+      <<: *encoder
+      img_size: 112
+    learning_rate: 0.0005       # [derived] 0.001 * sqrt(256 / 1024)
+    callbacks:                  # [engineering] official: every 3125 it
+      - _target_: pytorch_lightning.callbacks.ModelCheckpoint
+        every_n_train_steps: 3125
+        save_top_k: -1
+        save_last: true
+        filename: "step{step}"
+        auto_insert_metric_name: false
+      - _target_: pytorch_lightning.callbacks.LearningRateMonitor
+        logging_interval: step
 
+# Documentation only: the batch size of your DataLoader (4 GPUs).
 data:
   3dino:
-    batch_size_per_gpu: 128     # 512 in total [paper]
-    iterations_per_epoch: 1250  # [derived] see "Epochs"
-    min_dicom_slices: 24        # [paper]
-    # Intensity normalization: percentiles mapped to -1 and 1 [paper]
-    intensity_percentiles: [0.05, 99.95]
-    intensity_range: [-1.0, 1.0]
+    batch_size_per_gpu: 128     # [paper] 512 in total
   3dino_highres:
-    batch_size_per_gpu: 64      # 256 in total [paper]
-    iterations_per_epoch: 125   # [derived] see "Epochs"
-    min_dicom_slices: 48        # [paper]
-    intensity_percentiles: [0.05, 99.95]
-    intensity_range: [-1.0, 1.0]
+    batch_size_per_gpu: 64      # [paper] 256 in total
 
 # Arguments of dino3d_augmentations() in 3dino.py
 augmentations:
   3dino: &pretraining_augmentations
-    n_local_crops: 8            # [DINOv2]
+    n_local_crops: 8            # [official]
     global_crop_size: 96        # [paper]
     local_crop_size: 48         # [paper]
-    global_scale_inplane: [0.48, 1.0]     # [paper]
-    global_scale_crossslice: [0.5, 1.0]   # [paper]
-    local_scale_inplane: [0.16, 0.48]     # [paper]
-    local_scale_crossslice: [0.2, 0.5]    # [paper]
-    ratio_inplane: [0.75, 1.3333333333333333]  # torchvision default
-    min_slices: 24              # [paper]
-    percentiles: [0.05, 99.95]  # [paper]
-    # The types of intensity augmentations are given in the paper (contrast,
-    # additive noise, Gibbs noise, histogram shift) but NOT their
-    # probabilities nor magnitudes (MONAI defaults and DINOv2-like
-    # probabilities are used: ASSUMPTIONS, see 3dino.py).
-    flip_prob: 0.5
-    contrast_prob: 0.8
-    contrast_gamma: [0.5, 4.5]
-    histogram_shift_prob: 0.2
-    histogram_shift_control_points: 10
-    gibbs_prob: 0.2
+    # Volume fraction = in-plane area scale x cross-slice scale [paper]
+    global_scale: [0.24, 1.0]   # [derived] (0.48, 1.0) x (0.5, 1.0)
+    local_scale: [0.032, 0.24]  # [derived] (0.16, 0.48) x (0.2, 0.5)
+    ratio: [0.9, 1.1111111111111112]  # [official] (0.9, 1 / 0.9)
+    percentiles: [0.05, 99.95]  # [paper] mapped to -1 / 1, clipped [official]
+    flip_prob: 0.3              # [official] per axis
+    rotate_prob: 0.3            # [official] per plane, 90-degree multiples
+    # One of {gamma, Gaussian noise, histogram shift}, each applied with
+    # `intensity_prob`, in all views [official]
+    intensity_prob: 0.8
+    gamma: [0.5, 2.0]
+    noise_std: 0.002            # std ~ U(0, noise_std)
+    num_control_points: 10
+    # One of {smooth, sharpen} with probability blur_probs[v] for global crop
+    # 1, global crop 2; local crops only smooth [official]
+    blur_probs: [1.0, 0.1, 0.5]
+    smooth_sigma: [0.25, 1.5]   # per axis, MONAI default
+    sharpen_sigma: [0.5, 1.0]   # per axis, MONAI default
+    sharpen_alpha: [10.0, 30.0]
+    gibbs_prob: 0.2             # global crop 2 only [official]
     gibbs_alpha: [0.0, 1.0]
-    noise_prob: 0.2
-    noise_std: 0.1
-    blur_probs: [1.0, 0.1, 0.5]  # global crop 1, global crop 2, local crops
-    blur_sigma: [0.25, 1.5]
   3dino_highres:
     <<: *pretraining_augmentations
     global_crop_size: 112       # [paper]
     local_crop_size: 64         # [paper]
-    min_slices: 48              # [paper]
