@@ -607,6 +607,12 @@ class VisionTransformer3D(nn.Module):
         """
         grid = self._compute_grid_shape(x)
         x = self.patch_embed(x)
+        if masks is not None:
+            if self.mask_token is None:
+                raise ValueError("`masks` requires `mask_token=True`.")
+            x = torch.where(
+                masks.unsqueeze(-1), self.mask_token.to(x.dtype), x
+            )
         x = self._pos_embed(x, grid)
         x = self.patch_drop(x)
         x = self.norm_pre(x)

@@ -119,7 +119,7 @@ class DINOv2(DINO):
             num_local_crops=self.num_local_crops,
         )
         glob = torch.cat(X[: self.num_large_crops])
-        n_patches = math.prod(self.student._patch_grid(glob))
+        n_patches = math.prod(self.student._compute_grid_shape(glob))
         masks = self._sample_masks(len(glob), n_patches, glob.device)
         n_prefix = self.student.num_prefix_tokens
 
