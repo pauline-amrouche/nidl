@@ -16,7 +16,7 @@ from timm.layers import trunc_normal_
 from timm.models.vision_transformer import Attention, Block, Mlp
 from torch import Tensor, nn
 
-from ...backbones.volume.utils.pos_embed import build_3d_sincos_posemb
+from .utils.pos_embed import build_3d_sincos_posemb
 
 
 def _to_3tuple(x: int | Sequence[int]) -> tuple[int, int, int]:
@@ -84,7 +84,8 @@ class PatchEmbed3D(nn.Module):
     bias : bool, default=True
         Whether to use bias in the projection layer.
     strict_img_size : bool, default=True
-        Whether to require exact input size during forward.
+        Whether to require the input spatial size to match ``img_size``
+        exactly during forward.
     flatten : bool, default=True
         Whether to flatten to token sequence.
     output_fmt : str, default="NLC"
@@ -220,7 +221,12 @@ class VisionTransformer3D(nn.Module):
         Whether to apply normalization after pooling. If ``None``, defaults
         to ``global_pool == "avg"``.
     dynamic_img_size : bool, default=False
-        Accept any input size (position embeddings are resized).
+        Whether to accept inputs whose spatial size differs from
+        ``img_size``. If ``True``, patch position embeddings are resized on
+        the fly (with trilinear interpolation, or rebuilt exactly if
+        ``pos_embed="sincos"``). The spatial size of each input volume must
+        still be divisible by ``patch_size``; this is checked at every
+        forward pass.
     pos_embed : {"learned", "sincos", "none"}, default="learned"
         Absolute positional embedding mode.
     drop_rate : float, default=0.0
@@ -299,6 +305,7 @@ class VisionTransformer3D(nn.Module):
         self.num_reg_tokens = int(reg_tokens)
         self.no_embed_class = bool(no_embed_class)
         self.dynamic_img_size = dynamic_img_size
+        self.pos_embed_type = pos_embed
         self.num_prefix_tokens = (
             1 if class_token else 0
         ) + self.num_reg_tokens
@@ -478,23 +485,49 @@ class VisionTransformer3D(nn.Module):
 
         return self.pos_drop(x)
 
-    def _patch_grid(self, x: Tensor) -> list[int]:
-        """Patch grid ``[H', W', D']`` of an input ``(B, C, H, W, D)``."""
+    def _compute_grid_shape(self, x: Tensor) -> list[int]:
+        """
+        Compute the patch grid shape ``[H', W', D']`` for an input of
+        shape ``(B, C, H, W, D)``.
+
+        The spatial shape ``(H, W, D)`` is checked against the patch size
+        on every call, so each input volume is validated, not only the
+        ``img_size`` given at construction. This matters when
+        ``dynamic_img_size=True``, where volumes of different shapes can be
+        passed to the model.
+
+        Raises
+        ------
+        ValueError
+            If one spatial dimension of the input volume is not divisible
+            by the patch size.
+        """
         patch_size = self.patch_embed.patch_size
-        return [s // p for s, p in zip(x.shape[-3:], patch_size, strict=False)]
+        _assert_divisible(tuple(x.shape[-3:]), patch_size)
+        return [s // p for s, p in zip(x.shape[-3:], patch_size, strict=True)]
 
     def _resize_pos_embed(self, grid: Sequence[int]) -> Optional[Tensor]:
-        """Trilinear resize of the patch position embeddings to ``grid``
-        (prefix rows unchanged)."""
+        """
+        Resize the patch position embeddings to the target patch grid
+        ``grid``.
+
+        Learned embeddings are resized with trilinear interpolation, while
+        sin-cos embeddings are rebuilt exactly for the new grid. Prefix
+        token embeddings, if any, are kept unchanged.
+        """
         grid = tuple(grid)
         if self.pos_embed is None or grid == tuple(self.grid_size):
             return self.pos_embed
         n = 0 if self.no_embed_class else self.num_prefix_tokens
         prefix, pos = self.pos_embed[:, :n], self.pos_embed[:, n:]
-        pos = pos.reshape(1, *self.grid_size, -1).permute(0, 4, 1, 2, 3)
-        pos = nn.functional.interpolate(
-            pos, size=grid, mode="trilinear", align_corners=False
-        )
+        if self.pos_embed_type == "sincos":
+            pos = build_3d_sincos_posemb(*grid, embed_dim=self.embed_dim)
+            pos = pos.to(prefix)
+        else:
+            pos = pos.reshape(1, *self.grid_size, -1).permute(0, 4, 1, 2, 3)
+            pos = nn.functional.interpolate(
+                pos, size=grid, mode="trilinear", align_corners=False
+            )
         return torch.cat([prefix, pos.flatten(2).transpose(1, 2)], dim=1)
 
     def _patch_tokens(self, x: Tensor) -> Tensor:
@@ -572,14 +605,8 @@ class VisionTransformer3D(nn.Module):
         torch.Tensor
             Token features of shape ``(B, N_total, C)``.
         """
-        grid = self._patch_grid(x)
+        grid = self._compute_grid_shape(x)
         x = self.patch_embed(x)
-        if masks is not None:
-            if self.mask_token is None:
-                raise ValueError("`masks` requires `mask_token=True`.")
-            x = torch.where(
-                masks.unsqueeze(-1), self.mask_token.to(x.dtype), x
-            )
         x = self._pos_embed(x, grid)
         x = self.patch_drop(x)
         x = self.norm_pre(x)
@@ -672,7 +699,7 @@ class VisionTransformer3D(nn.Module):
         n_blocks = len(self.blocks)
         take = {i if i >= 0 else n_blocks + i for i in indices}
 
-        grid = self._patch_grid(x)
+        grid = self._compute_grid_shape(x)
         x = self.patch_embed(x)
         x = self._pos_embed(x, grid)
         x = self.patch_drop(x)

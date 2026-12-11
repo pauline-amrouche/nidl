@@ -15,11 +15,12 @@ from nidl.transforms.transforms import MultiViewsTransform, Identity, DinoTransf
 from nidl.transforms.volume.augmentation import (
     RandomRotation, RandomFlip, RandomResizedCrop, RandomErasing,
     RandomGaussianBlur, RandomGaussianNoise, RandomBiasField,
-    RandomContrastAdjust, RandomAffine
+    RandomContrastAdjust, RandomAffine, RandomGamma,
+    RandomHistogramShift, RandomGaussianSharpen, RandomGibbsNoise
 )
 from nidl.transforms.volume.preprocessing import (
     ZNormalization, RobustRescaling, CropOrPad, Resize, Resample,
-    Letterbox, InverseLetterbox   
+    Letterbox, InverseLetterbox, CropForeground
 )
 
 
@@ -626,7 +627,98 @@ class TestRandomGaussianNoise(unittest.TestCase):
             RandomGaussianNoise(mean=0, std=(-1.0, 0.1))
 
 
+class TestMRIIntensityAugmentations(unittest.TestCase):
+    """ RandomGamma, RandomHistogramShift, RandomGaussianSharpen and
+    RandomGibbsNoise (3DINO intensity augmentations).
+    """
+    def setUp(self):
+        np.random.seed(0)
+        self.transforms = [RandomGamma(), RandomHistogramShift(),
+                           RandomGaussianSharpen(), RandomGibbsNoise()]
+
+    def test_output_type_and_shape(self):
+        for tf in self.transforms:
+            for shape in [(8, 12, 10), (2, 8, 12, 10)]:
+                for dtype in [np.float32, np.float64, np.int16]:
+                    out = tf((np.random.rand(*shape) * 100).astype(dtype))
+                    self.assertIsInstance(out, np.ndarray)
+                    self.assertEqual((out.shape, out.dtype), (shape, dtype))
+                for dtype in [torch.float32, torch.float64]:
+                    out = tf(torch.rand(*shape, dtype=dtype))
+                    self.assertIsInstance(out, torch.Tensor)
+                    self.assertEqual((out.shape, out.dtype), (shape, dtype))
+                    self.assertTrue(torch.isfinite(out).all())
+
+    def test_gamma(self):
+        x = np.linspace(-1, 1, 1000).reshape(10, 10, 10)
+        out = RandomGamma(gamma=(2, 2))(x)
+        expected = ((x + 1) / 2) ** 2 * 2 - 1
+        self.assertTrue(np.allclose(out, expected, atol=1e-6))
+        out = RandomGamma(gamma=(1, 1))(x)  # identity
+        self.assertTrue(np.allclose(out, x, atol=1e-6))
+
+    def test_histogram_shift(self):
+        """Monotonic remapping, range kept, values changed; a constant
+        volume is unchanged."""
+        x = np.linspace(-1, 1, 1000).reshape(10, 10, 10)
+        out = RandomHistogramShift(num_control_points=4)(x)
+        self.assertTrue(np.all(np.diff(out.ravel()) >= 0))
+        self.assertAlmostEqual(out.min(), -1)
+        self.assertAlmostEqual(out.max(), 1)
+        self.assertFalse(np.allclose(out, x))
+        const = np.full((4, 4, 4), 3.0)
+        self.assertTrue(np.array_equal(RandomHistogramShift()(const), const))
+
+    def test_sharpen(self):
+        """Constant volumes (one per channel) are unchanged; an edge gets an
+        overshoot."""
+        x = np.stack([np.full((8, 8, 8), 1.0), np.full((8, 8, 8), 5.0)])
+        self.assertTrue(np.allclose(RandomGaussianSharpen()(x), x))
+        edge = np.zeros((16, 16, 16))
+        edge[8:] = 1
+        out = RandomGaussianSharpen()(edge)
+        self.assertGreater(out.max(), 1)
+        self.assertLess(out.min(), 0)
+
+    def test_gibbs(self):
+        """Mean kept and ringing near an edge; radius 0 edge cases."""
+        edge = np.zeros((16, 16, 16))
+        edge[8:] = 1
+        out = RandomGibbsNoise(alpha=(0.5, 0.5))(edge)
+        self.assertAlmostEqual(out.mean(), edge.mean())
+        self.assertLess(out.min(), -0.01)  # ripples below 0
+        # Radius 0: even size, nothing kept (as MONAI); odd size, only the
+        # zero frequency, i.e. the mean
+        out = RandomGibbsNoise(alpha=(1, 1))(edge)
+        self.assertTrue(np.allclose(out, 0))
+        x = np.random.rand(15, 15, 15)
+        out = RandomGibbsNoise(alpha=(1, 1))(x)
+        self.assertTrue(np.allclose(out, x.mean()))
+
+    def test_invalid_parameters(self):
+        with self.assertRaises(ValueError):
+            RandomGamma(gamma=(-1, 2))
+        with self.assertRaises(ValueError):
+            RandomHistogramShift(num_control_points=2)
+        with self.assertRaises(ValueError):
+            RandomGaussianSharpen(sigma1=(0.5, 1.0), sigma2=0.8)
+        with self.assertRaises(ValueError):
+            RandomGibbsNoise(alpha=(0.5, 1.5))
+
+
 class TestZNormalization(unittest.TestCase):
+    def test_torch_keeps_dtype_and_device(self):
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            for dtype in [torch.float32, torch.float64]:
+                x = torch.rand(2, 8, 8, 8, dtype=dtype, device=device)
+                out = ZNormalization()(x)
+                self.assertEqual(out.dtype, dtype)
+                self.assertEqual(out.device, x.device)
+                self.assertTrue(torch.allclose(
+                    out[0].mean(), torch.zeros((), dtype=dtype, device=device),
+                    atol=1e-5))
+
     def setUp(self):
         self.shape_3d = (10, 10, 10)
         self.shape_4d = (3, 10, 10, 10)
@@ -809,9 +901,79 @@ class TestRobustRescaling(unittest.TestCase):
         self.assertTrue(np.allclose(output, 0.0, atol=1e-6))
 
 
+class TestCropForeground(unittest.TestCase):
+    def test_bounding_box(self):
+        x = np.zeros((2, 10, 12, 14), dtype=np.float32)
+        x[0, 2:5, 3:7, 4:9] = 1  # channel 0
+        x[1, 6, 8, 10] = 2       # channel 1 extends the box
+        out = CropForeground()(x)
+        self.assertEqual(out.shape, (2, 5, 6, 7))
+        self.assertTrue(np.array_equal(out, x[:, 2:7, 3:9, 4:11]))
+        out = CropForeground()(torch.from_numpy(x[0]))
+        self.assertIsInstance(out, torch.Tensor)
+        self.assertEqual(tuple(out.shape), (3, 4, 5))
+
+    def test_threshold_and_empty(self):
+        x = np.full((6, 6, 6), -1.0)
+        self.assertTrue(np.array_equal(CropForeground()(x), x))  # no fg
+        x[1:3, 2:4, 3:5] = 0.5
+        out = CropForeground(threshold=-1)(x)
+        self.assertEqual(out.shape, (2, 2, 2))
+
+
 class TestCropOrPad(unittest.TestCase):
     def setUp(self):
         self.shape_3d = (16, 29, 32)
+
+    def test_torch_padding_matches_numpy(self):
+        """Tensors are padded with torch (no numpy round trip) and give the
+        same output as numpy arrays."""
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for mode in ["constant", "edge", "reflect", "wrap", "symmetric"]:
+            for shape in [(30, 50, 28), (2, 30, 50, 28), (2, 70, 20, 64)]:
+                x = np.random.rand(*shape).astype(np.float32)
+                transform = CropOrPad((40, 40, 40), padding_mode=mode)
+                expected = transform(x)
+                for device in devices:
+                    out = transform(torch.from_numpy(x).to(device))
+                    self.assertIsInstance(out, torch.Tensor)
+                    self.assertEqual(out.device.type, device)
+                    self.assertTrue(np.array_equal(out.cpu().numpy(), expected))
+
+    def test_torch_padding_does_not_use_numpy(self):
+        """Constant padding of a tensor stays in torch."""
+        x = torch.rand(1, 24, 24, 24)
+        with patch("numpy.pad", side_effect=AssertionError("np.pad called")):
+            out = CropOrPad((32, 32, 32), constant_values=1.0)(x)
+        self.assertEqual(tuple(out.shape), (1, 32, 32, 32))
+        self.assertTrue(torch.all(out[:, :4] == 1.0))
+
+    def test_large_reflect_wrap_padding_matches_numpy(self):
+        """'reflect'/'wrap' pads larger than the dimension match numpy."""
+        x = np.random.rand(4, 30, 30).astype(np.float32)
+        for mode in ["reflect", "wrap", "symmetric"]:
+            transform = CropOrPad((20, 30, 30), padding_mode=mode)
+            out = transform(torch.from_numpy(x))
+            self.assertTrue(np.array_equal(out.numpy(), transform(x)))
+
+    def test_torch_padding_exact_for_integers(self):
+        """Non-constant modes copy integer values exactly (no float cast)."""
+        x = np.random.randint(-2**62, 2**62, (2, 4, 5, 6), dtype=np.int64)
+        x[0, 0, 0, 0] = 2**53 + 1
+        for mode in ["edge", "reflect", "wrap", "symmetric"]:
+            transform = CropOrPad((7, 9, 11), padding_mode=mode)
+            out = transform(torch.from_numpy(x))
+            self.assertEqual(out.dtype, torch.int64)
+            self.assertTrue(np.array_equal(out.numpy(), transform(x)))
+
+    def test_torch_output_is_a_copy(self):
+        """Like numpy, the output never shares memory with the input."""
+        for mode in ["constant", "edge"]:
+            for target in [(4, 5, 6), (2, 3, 4), (6, 7, 8)]:
+                x = torch.zeros(4, 5, 6)
+                out = CropOrPad(target, padding_mode=mode)(x)
+                out += 1
+                self.assertEqual(x.sum().item(), 0)
 
     def _generate_data(self, shape, kind='np', fill_value=1):
         if kind == 'np':
